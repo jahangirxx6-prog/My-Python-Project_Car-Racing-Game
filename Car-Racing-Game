@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+# car_racer_tk.py
+# Simple top-down car dodger using tkinter
+# Press Enter to start/restart. Use ← → or A/D to move.
+# Works with plain Python 3.14 (no external packages required).
+
+import tkinter as tk
+import time
+import random
+import json
+from pathlib import Path
+
+# ---------- Config ----------
+WIN_W, WIN_H = 420, 700
+ROAD_X, ROAD_W = 40, 340
+LANES = 3
+LANE_W = ROAD_W / LANES
+FPS = 60
+PLAYER_H = 90
+PLAYER_W_RATIO = 0.6
+OB_MIN_H, OB_MAX_H = 60, 110
+OB_SPEED_BASE = 3.0
+SPAWN_BASE_MS = 1200
+HIGHSCORE_FILE = Path.home() / ".car_racer_highscore.json"
+
+# ---------- Persistence ----------
+def load_highscore():
+    try:
+        if HIGHSCORE_FILE.exists():
+            data = json.loads(HIGHSCORE_FILE.read_text())
+            return int(data.get("highscore", 0))
+    except Exception:
+        pass
+    return 0
+
+def save_highscore(hs):
+    try:
+        HIGHSCORE_FILE.write_text(json.dumps({"highscore": int(hs)}))
+    except Exception:
+        pass
+
+# ---------- Game ----------
+class Game:
+    def __init__(self, root):
+        self.root = root
+        self.canvas = tk.Canvas(root, width=WIN_W, height=WIN_H, bg="#111", highlightthickness=0)
+        self.canvas.pack()
+        self.state = "menu"  # menu | playing | gameover | paused
+        self.score = 0
+        self.highscore = load_highscore()
+        self.last_time = time.time()
+        self.spawn_ms = SPAWN_BASE_MS
+        self.last_spawn = 0.0
+        self.speed_mult = 1.0
+        self.obstacles = []
+        self.keys = set()
+        self.enter_locked = False
+
+        # Player init (lane index)
+        self.player = {"lane": 1, "width": LANE_W * PLAYER_W_RATIO,
+                       "height": PLAYER_H,
+                       "y": WIN_H - 140}
+        self.player["x"] = ROAD_X + self.player["lane"] * LANE_W + (LANE_W - self.player["width"]) / 2
+
+        # Bindings
+        root.bind("<KeyPress>", self.on_keydown)
+        root.bind("<KeyRelease>", self.on_keyup)
+
+        # Intro draw
+        self.draw_once()
+
+        # start update loop via tk after
+        self._tick_ms = int(1000 / FPS)
+        self.root.after(self._tick_ms, self.loop)
+
+    # Input
+    def on_keydown(self, ev):
+        k = ev.keysym
+        if k == "Return":  # Enter
+            if not self.enter_locked:
+                self.enter_locked = True
+                self.root.after(200, lambda: setattr(self, "enter_locked", False))
+                if self.state in ("menu", "gameover"):
+                    self.start_game()
+            return
+        if k in ("Left", "Right", "a", "A", "d", "D"):
+            self.keys.add(k)
+        if k in ("p", "P"):
+            if self.state == "playing":
+                self.state = "paused"
+            elif self.state == "paused":
+                self.state = "playing"
+
+    def on_keyup(self, ev):
+        k = ev.keysym
+        if k in self.keys:
+            self.keys.remove(k)
+
+    def reset(self):
+        self.score = 0
+        self.spawn_ms = SPAWN_BASE_MS
+        self.speed_mult = 1.0
+        self.obstacles.clear()
+        self.player["lane"] = 1
+        self.player["x"] = ROAD_X + self.player["lane"] * LANE_W + (LANE_W - self.player["width"]) / 2
+        self.last_spawn = time.time()
+
+    def start_game(self):
+        self.reset()
+        self.state = "playing"
+        self.last_time = time.time()
+
+    # Obstacle spawn
+    def spawn_obstacle(self):
+        lane = random.randrange(LANES)
+        w = LANE_W * (0.6 + random.random() * 0.3)
+        h = random.randint(OB_MIN_H, OB_MAX_H)
+        x = ROAD_X + lane * LANE_W + (LANE_W - w) / 2
+        y = -h - 10
+        speed = OB_SPEED_BASE * (0.9 + random.random() * 0.8)
+        self.obstacles.append({"x": x, "y": y, "w": w, "h": h, "speed": speed, "lane": lane})
+
+    # Collision
+    @staticmethod
+    def rects_overlap(a, b):
+        return not (a["x"] + a["w"] < b["x"] or a["x"] > b["x"] + b["w"] or a["y"] + a["h"] < b["y"] or a["y"] > b["y"] + b["h"])
+
+    # Draw helpers
+    def draw_background(self):
+        c = self.canvas
+        c.delete("bg")
+        # road
+        c.create_rectangle(0,0,WIN_W,WIN_H, fill="#1b1b1b", width=0, tags="bg")
+        c.create_rectangle(ROAD_X,0,ROAD_X+ROAD_W,WIN_H, fill="#2e2e2e", width=0, tags="bg")
+        c.create_rectangle(ROAD_X-8,0,ROAD_X,WIN_H, fill="#1a1a1a", width=0, tags="bg")
+        c.create_rectangle(ROAD_X+ROAD_W,0,ROAD_X+ROAD_W+8,WIN_H, fill="#1a1a1a", width=0, tags="bg")
+        # dashed lanes
+        dash_offset = int((time.time()*50) % 50)
+        for i in range(1, LANES):
+            x = ROAD_X + i * LANE_W
+            y = -100 + dash_offset
+            while y < WIN_H:
+                c.create_line(x, y, x, y+30, fill="#cfcfcf", width=4, tags="bg")
+                y += 50
+
+    def draw_player(self):
+        c = self.canvas
+        p = self.player
+        # shadow
+        c.create_rectangle(p["x"] + p["width"]*0.08, p["y"] + p["height"] - 8,
+                           p["x"] + p["width"]*0.92, p["y"] + p["height"] + 2,
+                           fill="#0a0a0a", width=0, tags="player")
+        # body
+        c.create_rectangle(p["x"], p["y"], p["x"] + p["width"], p["y"] + p["height"],
+                           fill="#ff3b3b", width=0, tags="player")
+        # windshield
+        c.create_rectangle(p["x"] + p["width"]*0.15, p["y"] + p["height"]*0.08,
+                           p["x"] + p["width"]*0.85, p["y"] + p["height"]*0.38,
+                           fill="#6fb7ff", width=0, tags="player")
+        # headlights
+        c.create_rectangle(p["x"] + 6, p["y"] + p["height"] - 28,
+                           p["x"] + 14, p["y"] + p["height"] - 22,
+                           fill="#ffd88c", width=0, tags="player")
+        c.create_rectangle(p["x"] + p["width"] - 14, p["y"] + p["height"] - 28,
+                           p["x"] + p["width"] - 6, p["y"] + p["height"] - 22,
+                           fill="#ffd88c", width=0, tags="player")
+
+    def draw_obstacles(self):
+        c = self.canvas
+        c.delete("obs")
+        for o in self.obstacles:
+            c.create_rectangle(o["x"], o["y"], o["x"] + o["w"], o["y"] + o["h"],
+                               fill="#4a4a4a", width=0, tags="obs")
+            # windows
+            c.create_rectangle(o["x"] + o["w"]*0.15, o["y"] + o["h"]*0.12,
+                               o["x"] + o["w"]*0.85, o["y"] + o["h"]*0.4,
+                               fill="#85c6ff", width=0, tags="obs")
+            # stripe
+            c.create_rectangle(o["x"] + 6, o["y"] + o["h"]*0.62,
+                               o["x"] + o["w"] - 6, o["y"] + o["h"]*0.62 + 10,
+                               fill="#2a2a2a", width=0, tags="obs")
+
+    def draw_hud(self):
+        c = self.canvas
+        c.delete("hud")
+        c.create_rectangle(8,8,150,60, fill="black", stipple="gray50", width=0, tags="hud")
+        c.create_text(16, 25, anchor="w", text=f"Score: {int(self.score)}", fill="white", font=("TkDefaultFont", 12), tags="hud")
+        c.create_text(16, 45, anchor="w", text=f"High: {int(self.highscore)}", fill="white", font=("TkDefaultFont", 12), tags="hud")
+        if self.state == "menu":
+            c.create_rectangle(WIN_W/2 - 160, WIN_H/2 - 70, WIN_W/2 + 160, WIN_H/2 + 70, fill="black", stipple="gray25", width=0, tags="hud")
+            c.create_text(WIN_W/2, WIN_H/2 - 20, text="CAR RACING (tkinter)", fill="white", font=("TkDefaultFont", 18), tags="hud")
+            c.create_text(WIN_W/2, WIN_H/2 + 10, text="Press Enter to Play", fill="white", font=("TkDefaultFont", 14), tags="hud")
+        elif self.state == "gameover":
+            c.create_rectangle(WIN_W/2 - 160, WIN_H/2 - 70, WIN_W/2 + 160, WIN_H/2 + 70, fill="black", stipple="gray25", width=0, tags="hud")
+            c.create_text(WIN_W/2, WIN_H/2 - 8, text="GAME OVER", fill="white", font=("TkDefaultFont", 18), tags="hud")
+            c.create_text(WIN_W/2, WIN_H/2 + 18, text=f"Score: {int(self.score)}", fill="white", font=("TkDefaultFont", 14), tags="hud")
+            c.create_text(WIN_W/2, WIN_H/2 + 44, text="Press Enter to restart", fill="white", font=("TkDefaultFont", 12), tags="hud")
+        elif self.state == "paused":
+            c.create_rectangle(WIN_W/2 - 120, WIN_H/2 - 40, WIN_W/2 + 120, WIN_H/2 + 40, fill="black", stipple="gray25", width=0, tags="hud")
+            c.create_text(WIN_W/2, WIN_H/2 + 6, text="PAUSED", fill="white", font=("TkDefaultFont", 16), tags="hud")
+
+    # Game loop tick
+    def loop(self):
+        now = time.time()
+        dt = max(1/1000, min(0.05, now - self.last_time))
+        self.last_time = now
+
+        if self.state == "playing":
+            # input: simple lane shift on key press (debounced by clearing key)
+            if any(k in self.keys for k in ("Left", "a", "A")) and self.player["lane"] > 0:
+                self.player["lane"] -= 1
+                # clear left keys so hold doesn't keep skipping lanes
+                self.keys.discard("Left"); self.keys.discard("a"); self.keys.discard("A")
+            if any(k in self.keys for k in ("Right", "d", "D")) and self.player["lane"] < LANES - 1:
+                self.player["lane"] += 1
+                self.keys.discard("Right"); self.keys.discard("d"); self.keys.discard("D")
+
+            # smooth x interpolation
+            target_x = ROAD_X + self.player["lane"] * LANE_W + (LANE_W - self.player["width"]) / 2
+            self.player["x"] += (target_x - self.player["x"]) * min(12 * dt, 1)
+
+            # spawn
+            if (now - self.last_spawn) * 1000 > self.spawn_ms:
+                self.spawn_obstacle()
+                self.last_spawn = now
+
+            # speedup gradually
+            self.speed_mult += dt * 0.002
+            self.spawn_ms = max(450, self.spawn_ms - dt * 15 * self.speed_mult)
+
+            # move obstacles
+            for o in list(self.obstacles):
+                o["y"] += (o["speed"] + OB_SPEED_BASE * (self.speed_mult - 1)) * (60 * dt)
+                if o["y"] > WIN_H + 50:
+                    self.obstacles.remove(o)
+                    self.score += 10
+            # collision check
+            pbox = {"x": self.player["x"], "y": self.player["y"], "w": self.player["width"], "h": self.player["height"]}
+            for o in self.obstacles:
+                obox = {"x": o["x"], "y": o["y"], "w": o["w"], "h": o["h"]}
+                if self.rects_overlap(pbox, obox):
+                    self.state = "gameover"
+                    if self.score > self.highscore:
+                        self.highscore = int(self.score)
+                        save_highscore(self.highscore)
+
+            # time-score
+            self.score += int(dt * 60 * self.speed_mult)
+
+        # draw everything (tk canvas)
+        self.draw_background()
+        self.draw_obstacles()
+        self.draw_player()
+        self.draw_hud()
+
+        # schedule next tick
+        self.root.after(self._tick_ms, self.loop)
+
+    def draw_once(self):
+        self.draw_background()
+        self.draw_player()
+        self.draw_hud()
+
+# ---------- Main ----------
+def main():
+    root = tk.Tk()
+    root.title("Car Racer (tkinter) - Press Enter to Play")
+    # disable resizing for consistent layout
+    root.resizable(False, False)
+    # prevent focus stealing on some platforms
+    root.attributes("-topmost", False)
+    game = Game(root)
+    root.mainloop()
+
+if __name__ == "__main__":
+    main()
